@@ -103,3 +103,12 @@ describe("review queue model", () => {
     expect(submissions.map((submission) => submission.id)).toEqual(sourceOrder);
   });
 });
+
+it("keeps failed or running regrades out of completed score statistics", () => {
+  const entries = (["failed", "regrading"] as const).map((status) => ({
+    ...submissions[0],
+    evaluation: { ...submissions[0].evaluation!, status },
+  }));
+  expect(calculateAgentStats(entries).average).toBeNull();
+  expect(calculateReviewStats(entries).pending).toBe(2);
+});

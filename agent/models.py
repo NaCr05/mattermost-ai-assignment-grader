@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 CompletenessLevel = Literal["complete", "partial", "incomplete"]
 CorrectnessLevel = Literal[
@@ -37,7 +37,7 @@ class EvaluationRequest(BaseModel):
 
 
 class DimensionResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     level: str = Field(min_length=1)
     comment: str = Field(min_length=1, max_length=20_000)
@@ -51,6 +51,18 @@ class CorrectnessResult(DimensionResult):
     level: CorrectnessLevel
 
 
+def grade_from_score(score: int) -> Grade:
+    if score >= 90:
+        return "A"
+    if score >= 80:
+        return "B"
+    if score >= 70:
+        return "C"
+    if score >= 60:
+        return "D"
+    return "F"
+
+
 class EvaluationReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -58,8 +70,14 @@ class EvaluationReport(BaseModel):
     correctness: CorrectnessResult
     main_problems: list[str] = Field(min_length=1, max_length=50)
     suggestions: list[str] = Field(min_length=1, max_length=50)
-    score: int = Field(ge=0, le=100)
+    score: int = Field(strict=True, ge=0, le=100)
     grade: Grade
+
+    @model_validator(mode="after")
+    def check_grade(self) -> "EvaluationReport":
+        if self.grade != grade_from_score(self.score):
+            raise ValueError("The suggested grade must agree with the integer score.")
+        return self
 
     @field_validator("main_problems", "suggestions")
     @classmethod

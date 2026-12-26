@@ -1,3 +1,4 @@
+import { submitAnswer } from "../grading/submission";
 import express from "express";
 import type { CurrentUser } from "../auth/http-adapter";
 import type { createGradingModule } from "../grading/module";
@@ -40,40 +41,20 @@ export function createSubmissionsRouter(input: {
       if (user.role !== "student") {
         return response.status(403).json({ message: "Only a student can submit an answer" });
       }
-      const { answer } = request.body;
+      const { answer } = request.body ?? {};
       if (!isNonEmptyString(answer)) {
         return response.status(400).json({ message: "answer is required" });
       }
-      const assignmentId = request.params.id;
-      const assignment = await input.database.assignment.findUnique({ where: { id: assignmentId } });
-      if (!assignment) return response.status(404).json({ message: "Assignment not found" });
-      if (assignment.status !== "published") {
-        return response.status(409).json({ message: "Assignment is closed" });
+      const saved = await submitAnswer(input.database, {
+        assignmentId: request.params.id, studentId: user.id, answer,
+      });
+      if (saved.kind === "invalid") return response.status(400).json({ message: "Invalid answer length" });
+      if (saved.kind === "missing") return response.status(404).json({ message: "Assignment not found" });
+      if (saved.kind === "closed") return response.status(409).json({ message: "Assignment is closed" });
+      if (saved.kind === "busy") {
+        return response.status(409).json({ message: "Submission is being evaluated or changed. Retry after refreshing." });
       }
-      const existing = await input.database.submission.findUnique({
-        where: { assignmentId_studentId: { assignmentId, studentId: user.id } },
-      });
-      const submission = await input.database.$transaction(async (transaction) => {
-        if (existing) {
-          await transaction.evaluation.deleteMany({ where: { submissionId: existing.id } });
-          return transaction.submission.update({
-            where: { id: existing.id },
-            data: { answer: answer.trim(), status: "submitted", submittedAt: new Date() },
-            include: {
-              student: { select: { id: true, username: true, displayName: true, role: true } },
-              evaluation: true,
-            },
-          });
-        }
-        return transaction.submission.create({
-          data: { assignmentId, studentId: user.id, answer: answer.trim() },
-          include: {
-            student: { select: { id: true, username: true, displayName: true, role: true } },
-            evaluation: true,
-          },
-        });
-      });
-      response.status(existing ? 200 : 201).json(toSubmissionDto(submission));
+      response.status(saved.created ? 201 : 200).json(toSubmissionDto(saved.submission));
     } catch (error) {
       sendServerError(response, "Failed to submit answer", error);
     }

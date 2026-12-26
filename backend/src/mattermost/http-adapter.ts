@@ -1,3 +1,4 @@
+import { submitAnswer, validAssignmentSize } from "../grading/submission";
 import express from "express";
 import { GradingError, type createGradingModule } from "../grading/module";
 import { logError, logInfo, logWarn } from "../logger";
@@ -20,17 +21,29 @@ export function createMattermostRouter(input: {
 }) {
   const router = express.Router();
 
-  async function findUser(mattermostUserId: string, username: string) {
-    let user = await input.database.user.findFirst({
-      where: { disabledAt: null, OR: [{ mattermostUserId }, { username }] },
-    });
-    if (!user && username === input.teacherUsername) {
-      user = await input.database.user.findFirst({
+  async function findUser(mattermostUserId: string, username: string, allowBinding = false) {
+    const mapped = await input.database.user.findUnique({ where: { mattermostUserId } });
+    if (mapped) return mapped.disabledAt ? null : mapped;
+    // Only an authenticated slash command may create an initial binding.
+    if (!allowBinding) return null;
+    let candidate = await input.database.user.findUnique({ where: { username } });
+    if (!candidate && username === input.teacherUsername) {
+      candidate = await input.database.user.findFirst({
         where: { role: "teacher", passwordHash: { not: null }, disabledAt: null },
         orderBy: { createdAt: "asc" },
       });
     }
-    return user;
+    if (!candidate || candidate.disabledAt || candidate.mattermostUserId) return null;
+    const bound = await input.database.user.updateMany({
+      where: { id: candidate.id, mattermostUserId: null, disabledAt: null },
+      data: { mattermostUserId },
+    });
+    if (!bound.count) {
+      return input.database.user.findFirst({
+        where: { id: candidate.id, mattermostUserId, disabledAt: null },
+      });
+    }
+    return candidate;
   }
 
   router.post("/commands", async (request, response) => {
@@ -45,12 +58,9 @@ export function createMattermostRouter(input: {
       if (!isNonEmptyString(mattermostUserId) || !isNonEmptyString(username)) {
         return response.status(400).json(mattermostReply("缺少 Mattermost 用户信息。"));
       }
-      const user = await findUser(mattermostUserId, username);
+      const user = await findUser(mattermostUserId, username, true);
       if (!user) {
         return response.json(mattermostReply(`未找到系统用户 @${username}，请联系平台管理员配置账号映射。`));
-      }
-      if (!user.mattermostUserId) {
-        await input.database.user.update({ where: { id: user.id }, data: { mattermostUserId } });
       }
       const { parts, command } = parseMattermostCommand(text);
       logInfo("mattermost.command_received", {
@@ -77,6 +87,9 @@ export function createMattermostRouter(input: {
         if (!title || !deadlineText || !question) {
           return response.json(mattermostReply("格式错误：`/ds publish | 标题 | 截止时间 | 题目内容 | 其他说明`"));
         }
+        if (!validAssignmentSize(title, question, instructions)) {
+          return response.json(mattermostReply("标题最多 500 字，题目和说明各最多 50000 字。"));
+        }
         const deadline = parseMattermostDeadline(deadlineText);
         if (Number.isNaN(deadline.getTime())) return response.json(mattermostReply("截止时间格式无效。"));
         const assignment = await input.database.assignment.create({
@@ -92,29 +105,18 @@ export function createMattermostRouter(input: {
 
       if (command === "submit") {
         if (user.role !== "student") return response.json(mattermostReply("只有学生账号可以提交答案。"));
-        const [, assignmentId, ...answerParts] = parts;
-        const answer = answerParts.join(" | ").trim();
+        const [, assignmentId, answer] = parts;
         if (!assignmentId || !answer) {
           return response.json(mattermostReply("格式错误：`/ds submit | assignment_id | 答案内容`"));
         }
-        const assignment = await input.database.assignment.findUnique({ where: { id: assignmentId } });
-        if (!assignment) return response.json(mattermostReply("未找到对应作业。"));
-        if (assignment.status !== "published") return response.json(mattermostReply("该作业已经关闭。"));
-        const existing = await input.database.submission.findUnique({
-          where: { assignmentId_studentId: { assignmentId, studentId: user.id } },
-        });
-        const submission = await input.database.$transaction(async (transaction) => {
-          if (existing) {
-            await transaction.evaluation.deleteMany({ where: { submissionId: existing.id } });
-            return transaction.submission.update({
-              where: { id: existing.id },
-              data: { answer, status: "submitted", submittedAt: new Date() },
-            });
-          }
-          return transaction.submission.create({ data: { assignmentId, studentId: user.id, answer } });
-        });
+        const saved = await submitAnswer(input.database, { assignmentId, studentId: user.id, answer });
+        if (saved.kind === "missing") return response.json(mattermostReply("未找到对应作业。"));
+        if (saved.kind === "closed") return response.json(mattermostReply("该作业已经关闭。"));
+        if (saved.kind === "invalid") return response.json(mattermostReply("请提交不超过 200000 字的答案。"));
+        if (saved.kind === "busy") return response.json(mattermostReply("该提交正在评估或已更新，本次未保存，请稍后重试。"));
+        const { assignment, submission } = saved;
         try {
-          const result = await input.grading.evaluateSubmission({ submissionId: submission.id, actorId: user.id });
+          const result = await input.grading.evaluateSubmission({ submissionId: submission.id, actorId: user.id, expectedAnswer: submission.answer });
           const evaluation = result?.evaluation;
           return response.json(mattermostReply([
             `答案已提交：**${assignment.title}**`,

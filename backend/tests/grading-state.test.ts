@@ -1,3 +1,5 @@
+import { toSubmissionDto } from "../src/grading/dto";
+import { submitAnswer } from "../src/grading/submission";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createFakeEvaluationAgent } from "../src/grading/fake-agent-adapter";
@@ -114,6 +116,11 @@ test("Grading Module preserves failure and concurrency invariants", async (suite
       assert.doesNotMatch(savedEvaluation.errorMessage ?? "", /provider secret/);
       assert.equal(savedEvaluation.version, generated.evaluation.version + 1);
 
+      await assert.rejects(
+        () => success.evaluateSubmission({ submissionId: record.id }),
+        (error: unknown) => error instanceof GradingError && error.code === "conflict",
+      );
+
       const recovered = await failure.reviewEvaluation({
         kind: "modify",
         evaluationId: savedEvaluation.id,
@@ -129,6 +136,52 @@ test("Grading Module preserves failure and concurrency invariants", async (suite
       assert.equal(recoveredSubmission.status, "evaluated");
       assert.equal(recoveredEvaluation.status, "modified");
       assert.equal(recoveredEvaluation.errorMessage, null);
+    });
+
+    await suite.test("in-flight grading cannot be attached to a replacement answer", async () => {
+      const record = await submission("original");
+      const replacement = { assignmentId: record.assignmentId, studentId: student.id, answer: "revised" };
+      const grading = createGradingModule({
+        database: prisma,
+        evaluationAgent: createFakeEvaluationAgent(async (input) => {
+          assert.equal(input.submission.answer, "original");
+          const racing = await submitAnswer(prisma, replacement);
+          assert.equal(racing.kind, "busy");
+          return result;
+        }),
+      });
+      const graded = await grading.evaluateSubmission({ submissionId: record.id });
+      assert.ok(graded);
+      await grading.reviewEvaluation({
+        kind: "regrade", evaluationId: graded.evaluation.id, actorId: teacher.id,
+        expectedVersion: graded.evaluation.version,
+      });
+      const replaced = await submitAnswer(prisma, replacement);
+      assert.equal(replaced.kind, "saved");
+      assert.equal(replaced.submission.answer, "revised");
+      assert.equal(replaced.submission.evaluation, null);
+      assert.equal(await prisma.evaluationAudit.count({ where: { submissionId: record.id } }), 2);
+      await assert.rejects(
+        () => grading.evaluateSubmission({ submissionId: record.id, expectedAnswer: "original" }),
+        (error: unknown) => error instanceof GradingError && error.code === "conflict",
+      );
+      assert.equal((await prisma.submission.findUniqueOrThrow({ where: { id: record.id } })).status, "submitted");
+    });
+
+    await suite.test("a stale regrade rolls back its submission claim", async () => {
+      const record = await submission("stale regrade");
+      const grading = createGradingModule({ database: prisma, evaluationAgent: createFakeEvaluationAgent(result) });
+      const generated = await grading.evaluateSubmission({ submissionId: record.id });
+      assert.ok(generated);
+      await assert.rejects(
+        () => grading.reviewEvaluation({
+          kind: "regrade", evaluationId: generated.evaluation.id, actorId: teacher.id,
+          expectedVersion: generated.evaluation.version + 1,
+        }),
+        (error: unknown) => error instanceof GradingError && error.code === "conflict",
+      );
+      assert.equal((await prisma.submission.findUniqueOrThrow({ where: { id: record.id } })).status, "evaluated");
+      assert.equal(await prisma.evaluationAudit.count({ where: { submissionId: record.id } }), 1);
     });
 
     await suite.test("two initial evaluations allow one owner and one conflict", async () => {
@@ -227,6 +280,71 @@ test("Grading Module preserves failure and concurrency invariants", async (suite
         where: { submissionId: record.id, action: "regraded" },
       }), 1);
     });
+    const interrupted = () => new Date(Date.now() - 6 * 60 * 1000);
+
+    await suite.test("a terminated worker releases its initial claim to exactly one retry", async () => {
+      const record = await submission("interrupted initial grading");
+      const expired = await prisma.submission.update({
+        where: { id: record.id }, data: { status: "evaluating", updatedAt: interrupted() },
+      });
+      assert.equal(Reflect.get(toSubmissionDto(expired), "evaluationRetryable"), true);
+      let calls = 0;
+      const grading = createGradingModule({
+        database: prisma, evaluationAgent: createFakeEvaluationAgent(async () => { calls++; return result; }),
+      });
+      const outcomes = await Promise.allSettled([1, 2].map(() =>
+        grading.evaluateSubmission({ submissionId: record.id })));
+      assert.equal(outcomes.filter((item) => item.status === "fulfilled").length, 1);
+      assert.equal(calls, 1);
+      assert.equal(await prisma.evaluationAudit.count({ where: { submissionId: record.id } }), 1);
+    });
+
+    await suite.test("an interrupted regrade can be retried without losing the original audit", async () => {
+      const record = await submission("interrupted regrade");
+      const grading = createGradingModule({ database: prisma, evaluationAgent: createFakeEvaluationAgent(result) });
+      const original = await grading.evaluateSubmission({ submissionId: record.id });
+      assert.ok(original);
+      const command = {
+        kind: "regrade" as const, actorId: teacher.id,
+        evaluationId: original.evaluation.id, expectedVersion: original.evaluation.version,
+      };
+      await prisma.submission.update({
+        where: { id: record.id }, data: { status: "evaluating", updatedAt: interrupted() },
+      });
+      await prisma.evaluation.update({
+        where: { id: command.evaluationId }, data: { status: "regrading", updatedAt: interrupted() },
+      });
+      await assert.rejects(() => grading.reviewEvaluation({ ...command, expectedVersion: 99 }), GradingError);
+      const retried = await grading.reviewEvaluation(command);
+      assert.ok(retried);
+      assert.equal((await prisma.evaluation.findUniqueOrThrow({
+        where: { id: command.evaluationId },
+      })).version, command.expectedVersion + 1);
+      assert.equal(await prisma.evaluationAudit.count({ where: { submissionId: record.id } }), 2);
+    });
+
+    await suite.test("a delayed completion cannot write over a replacement after timeout", async () => {
+      const record = await submission("slow grading");
+      const grading = createGradingModule({
+        database: prisma, evaluationAgent: createFakeEvaluationAgent(async () => {
+          const current = await prisma.submission.findUniqueOrThrow({ where: { id: record.id } });
+          assert.notEqual(Reflect.get(toSubmissionDto(current), "evaluationRetryable"), true);
+          await prisma.submission.update({ where: { id: record.id }, data: { updatedAt: interrupted() } });
+          const replacement = await submitAnswer(prisma, {
+            assignmentId: record.assignmentId, studentId: student.id, answer: "retry after interruption",
+          });
+          assert.equal(replacement.kind, "saved");
+          return result;
+        }),
+      });
+      await assert.rejects(() => grading.evaluateSubmission({ submissionId: record.id }), GradingError);
+      const saved = await prisma.submission.findUniqueOrThrow({ where: { id: record.id }, include: { evaluation: true } });
+      assert.equal(saved.status, "submitted");
+      assert.equal(saved.answer, "retry after interruption");
+      assert.equal(saved.evaluation, null);
+      assert.equal(await prisma.evaluationAudit.count({ where: { submissionId: record.id } }), 0);
+    });
+
   } finally {
     await prisma.assignment.deleteMany({ where: { createdById: teacher.id } });
     await prisma.user.deleteMany({ where: { id: { in: [teacher.id, student.id] } } });

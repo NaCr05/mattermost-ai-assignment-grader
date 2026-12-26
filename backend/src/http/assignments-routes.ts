@@ -1,3 +1,5 @@
+import { parseAssignmentDeadline } from "../grading/deadline";
+import { validAssignmentSize } from "../grading/submission";
 import express from "express";
 import type { CurrentUser } from "../auth/http-adapter";
 import { toAssignmentDto } from "../grading/dto";
@@ -24,11 +26,15 @@ export function createAssignmentsRouter(input: {
       if (user?.role !== "teacher") {
         return response.status(403).json({ message: "Only a teacher can publish an assignment" });
       }
-      const { title, question, deadline, instructions } = request.body;
+      const { title, question, deadline, instructions } = request.body ?? {};
       if (!isNonEmptyString(title) || !isNonEmptyString(question) || !isNonEmptyString(deadline)) {
         return response.status(400).json({ message: "title, question and deadline are required" });
       }
-      const parsedDeadline = new Date(deadline);
+      if ((instructions != null && typeof instructions !== "string") ||
+          !validAssignmentSize(title.trim(), question.trim(), instructions?.trim())) {
+        return response.status(400).json({ message: "Assignment is outside the grading input limits" });
+      }
+      const parsedDeadline = parseAssignmentDeadline(deadline);
       if (Number.isNaN(parsedDeadline.getTime())) {
         return response.status(400).json({ message: "deadline must be a valid date" });
       }

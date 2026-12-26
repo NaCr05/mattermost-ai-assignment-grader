@@ -1,3 +1,5 @@
+import { expiredClaim } from "./submission";
+
 type PublicUserSource = {
   id: string;
   username: string;
@@ -129,6 +131,9 @@ export function toSubmissionDto(submission: PublicSubmissionSource) {
     studentId: submission.studentId,
     answer: submission.answer,
     status: submission.status,
+    ...(submission.status === "evaluating" && new Date(submission.updatedAt) <= expiredClaim().updatedAt.lte
+      ? { evaluationRetryable: true }
+      : {}),
     submittedAt: submission.submittedAt,
     ...(submission.assignment !== undefined
       ? { assignment: toAssignmentDto(submission.assignment) }
