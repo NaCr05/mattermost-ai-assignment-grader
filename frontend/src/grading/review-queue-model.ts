@@ -44,7 +44,7 @@ export function calculateReviewStats(submissions: Submission[]) {
   return {
     total: submissions.length,
     pending: submissions.filter(
-      (item) => !item.evaluation || item.evaluation.status === "generated",
+      (item) => item.evaluation?.status !== "confirmed" && item.evaluation?.status !== "modified",
     ).length,
     confirmed: submissions.filter(
       (item) => item.evaluation?.status === "confirmed",
@@ -57,7 +57,8 @@ export function calculateReviewStats(submissions: Submission[]) {
 
 export function calculateAgentStats(submissions: Submission[]) {
   const evaluations = submissions.flatMap((submission) =>
-    submission.evaluation ? [submission.evaluation] : [],
+    submission.evaluation && !["failed", "regrading"].includes(submission.evaluation.status)
+      ? [submission.evaluation] : [],
   );
   const scores = evaluations.map((evaluation) => evaluation.score);
   const gradeCounts = Object.fromEntries(
@@ -110,7 +111,7 @@ export function filterAndSortSubmissions(
       filters.status === "all" ||
       (filters.status === "unevaluated"
         ? !evaluation
-        : evaluation?.status === filters.status);
+        : (evaluation?.status ?? submission.status) === filters.status);
     const matchesGrade =
       filters.grade === "all" || evaluation?.grade === filters.grade;
 

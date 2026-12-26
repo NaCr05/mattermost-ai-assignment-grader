@@ -1,4 +1,5 @@
 import json
+import math
 import os
 
 from openai import OpenAI
@@ -15,7 +16,7 @@ def _nonnegative_float(value: str | None, default: float = 0.0) -> float:
         parsed = float(value) if value is not None else default
     except ValueError:
         return default
-    return parsed if parsed >= 0 else default
+    return parsed if math.isfinite(parsed) and parsed >= 0 else default
 
 
 class MockEvaluationProvider:
@@ -43,7 +44,7 @@ class MockEvaluationProvider:
             provider="mock",
             attempts=1,
             raw_output=raw_output,
-            model_name="mock-rules-v1",
+            model_name="mock-rules-v2",
             prompt_version=PROMPT_VERSION,
         )
 
@@ -74,6 +75,13 @@ class MockEvaluationProvider:
                 }
             return evaluate_pascal_submission(request)
 
+        task = f"{request.assignment.title} {request.assignment.question}".casefold()
+        is_reversal = (
+            ("链表" in task and any(word in task for word in ("翻转", "逆置", "反转")))
+            or ("linked list" in task and "revers" in task)
+        )
+        if not is_reversal:
+            return self._unrated_example()
         answer = request.submission.answer.lower()
 
         if all(
@@ -83,11 +91,11 @@ class MockEvaluationProvider:
             return EvaluationReport(
                 completeness={
                     "level": "complete",
-                    "comment": "答案覆盖了核心算法、复杂度和边界情况。",
+                    "comment": "检测到三个指针名及时间、空间复杂度标记。",
                 },
                 correctness={
                     "level": "correct",
-                    "comment": "三指针迭代思路正确，指针更新顺序合理。",
+                    "comment": "静态规则匹配到了三指针迭代的关键词，具体更新顺序仍需教师复核。",
                 },
                 main_problems=["当前为文本静态评估，尚未实际编译或运行代码。"],
                 suggestions=["补充可执行代码以及空链表、单节点链表测试。"],
@@ -99,7 +107,7 @@ class MockEvaluationProvider:
             return EvaluationReport(
                 completeness={
                     "level": "partial",
-                    "comment": "描述了反转方向和时间复杂度，但缺少完整步骤与空间复杂度。",
+                    "comment": "检测到反转相关的指针描述，完整步骤和复杂度仍需核对。",
                 },
                 correctness={
                     "level": "mostly_correct",
@@ -127,17 +135,21 @@ class MockEvaluationProvider:
                 grade="F",
             ), {"strategy": "linked_list_mock"}
 
+        return self._unrated_example()
+
+    @staticmethod
+    def _unrated_example() -> tuple[EvaluationReport, dict[str, object]]:
         return EvaluationReport(
             completeness={
                 "level": "partial",
-                "comment": "答案包含部分描述，但无法确认是否覆盖全部要求。",
+                "comment": "已收到答案。演示规则无法确认它是否覆盖了本题的要求。",
             },
             correctness={
                 "level": "uncertain",
-                "comment": "现有信息不足以稳定判断算法是否正确。",
+                "comment": "请教师按题目和评分标准复核。演示分数不代表实际成绩。",
             },
-            main_problems=["关键算法步骤或复杂度分析不够明确。"],
-            suggestions=["补充伪代码、关键指针变化和复杂度说明。"],
+            main_problems=["模拟评估缺少足够的判分依据。"],
+            suggestions=["请核对题意、解题依据和边界情况。"],
             score=55,
             grade="F",
         ), {"strategy": "generic_mock"}
@@ -209,7 +221,7 @@ class DeepSeekEvaluationProvider:
                 temperature=0,
                 max_tokens=1200,
             )
-            last_raw_output = response.choices[0].message.content or ""
+            last_raw_output = (response.choices[0].message.content or "") if response.choices else ""
             if response.usage is not None:
                 input_tokens += response.usage.prompt_tokens or 0
                 output_tokens += response.usage.completion_tokens or 0
@@ -238,6 +250,8 @@ class DeepSeekEvaluationProvider:
                     ),
                 )
             except ValidationError as error:
-                retry_error = str(error)
+                # Do not echo the previous model output or user-supplied keys.
+                kinds = {item["type"] for item in error.errors(include_input=False)}
+                retry_error = ", ".join(sorted(kinds))
 
         raise ValueError("Model output failed validation twice.")

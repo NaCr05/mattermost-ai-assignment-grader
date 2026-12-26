@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   Assignment,
   Evaluation,
@@ -66,14 +66,39 @@ export function useReviewWorkspace({
   >({});
   const [auditErrors, setAuditErrors] = useState<Record<string, string>>({});
 
+  const editVersion = useRef<number | null>(null);
+  const queueRead = useRef(0);
+  const listRead = useRef(0);
+  const auditRead = useRef(0);
+  const activeWrite = useRef<symbol | null>(null);
+
+  function selectAssignment(id: string) {
+    if (id === selectedId) return;
+    queueRead.current++;
+    listRead.current++;
+    auditRead.current++;
+    activeWrite.current = null;
+    setBusyId("");
+    setAssignmentsLoading(false);
+    setExpandedAuditId("");
+    setAuditLoadingId("");
+    setError("");
+    setNotice("");
+    setSummary(null);
+    cancelEditing();
+    setSelectedId(id);
+  }
+
   useEffect(() => {
     const controller = new AbortController();
+    const ticket = ++listRead.current;
     setAssignmentsLoading(true);
     setError("");
 
     gateway
       .listAssignments(controller.signal)
       .then((data) => {
+        if (controller.signal.aborted || ticket !== listRead.current) return;
         setAssignments(data);
         setSelectedId((current) =>
           current && data.some((assignment) => assignment.id === current)
@@ -82,7 +107,7 @@ export function useReviewWorkspace({
         );
       })
       .catch((requestError) => {
-        if (!isAbortError(requestError)) {
+        if (!controller.signal.aborted && ticket === listRead.current && !isAbortError(requestError)) {
           setError(
             requestError instanceof Error
               ? requestError.message
@@ -91,7 +116,7 @@ export function useReviewWorkspace({
         }
       })
       .finally(() => {
-        if (!controller.signal.aborted) setAssignmentsLoading(false);
+        if (!controller.signal.aborted && ticket === listRead.current) setAssignmentsLoading(false);
       });
 
     return () => controller.abort();
@@ -105,6 +130,7 @@ export function useReviewWorkspace({
     }
 
     const controller = new AbortController();
+    const ticket = ++queueRead.current;
     setQueueLoading(true);
     setSummary(null);
     setError("");
@@ -112,10 +138,10 @@ export function useReviewWorkspace({
     gateway
       .loadSubmissionSummary(selectedId, controller.signal)
       .then((data) => {
-        if (!controller.signal.aborted) setSummary(data);
+        if (!controller.signal.aborted && ticket === queueRead.current) setSummary(data);
       })
       .catch((requestError) => {
-        if (!isAbortError(requestError)) {
+        if (!controller.signal.aborted && ticket === queueRead.current && !isAbortError(requestError)) {
           setError(
             requestError instanceof Error
               ? requestError.message
@@ -124,7 +150,7 @@ export function useReviewWorkspace({
         }
       })
       .finally(() => {
-        if (!controller.signal.aborted) setQueueLoading(false);
+        if (!controller.signal.aborted && ticket === queueRead.current) setQueueLoading(false);
       });
 
     return () => controller.abort();
@@ -157,15 +183,18 @@ export function useReviewWorkspace({
     sortBy !== "newest";
 
   async function loadAudits(submissionId: string) {
+    const ticket = ++auditRead.current;
     try {
       setAuditLoadingId(submissionId);
       setAuditErrors((current) => ({ ...current, [submissionId]: "" }));
       const data = await gateway.loadEvaluationAudits(submissionId);
+      if (ticket !== auditRead.current) return;
       setAuditBySubmission((current) => ({
         ...current,
         [submissionId]: data.audits,
       }));
     } catch (requestError) {
+      if (ticket !== auditRead.current) return;
       setAuditErrors((current) => ({
         ...current,
         [submissionId]:
@@ -174,7 +203,7 @@ export function useReviewWorkspace({
             : "审计记录加载失败。",
       }));
     } finally {
-      setAuditLoadingId("");
+      if (ticket === auditRead.current) setAuditLoadingId("");
     }
   }
 
@@ -188,31 +217,35 @@ export function useReviewWorkspace({
     await loadAudits(submissionId);
   }
 
+  async function reloadQueue(id: string) {
+    const ticket = ++queueRead.current;
+    setQueueLoading(true);
+    try {
+      const summary = await gateway.loadSubmissionSummary(id);
+      if (ticket === queueRead.current) setSummary(summary);
+    } catch (error) {
+      if (ticket === queueRead.current) throw error;
+    } finally {
+      if (ticket === queueRead.current) setQueueLoading(false);
+    }
+  }
+
   async function refresh() {
+    const ticket = ++listRead.current;
     setAssignmentsLoading(true);
     setError("");
     setNotice("");
-
     const result = await captureWorkspaceAction(async () => {
       const data = await gateway.listAssignments();
+      if (ticket !== listRead.current) return;
       setAssignments(data);
-      const nextSelectedId =
-        selectedId && data.some((assignment) => assignment.id === selectedId)
-          ? selectedId
-          : selectDefaultAssignment(data);
-
-      if (nextSelectedId === selectedId && nextSelectedId) {
-        setQueueLoading(true);
-        setSummary(await gateway.loadSubmissionSummary(nextSelectedId));
-        setQueueLoading(false);
-      } else {
-        setSelectedId(nextSelectedId);
-      }
+      const next = data.some((a) => a.id === selectedId) ? selectedId : selectDefaultAssignment(data);
+      if (next !== selectedId) selectAssignment(next);
+      else if (next) await reloadQueue(next);
     });
-
+    if (ticket !== listRead.current) return;
     if (!result.ok) setError(result.message);
     setAssignmentsLoading(false);
-    setQueueLoading(false);
   }
 
   async function runAction(
@@ -220,28 +253,31 @@ export function useReviewWorkspace({
     action: () => Promise<void>,
     successMessage: string,
   ) {
+    if (activeWrite.current) return false;
+    const ticket = Symbol();
+    activeWrite.current = ticket;
+    const previousAuditRead = auditRead.current;
     setBusyId(id);
     setError("");
     setNotice("");
 
-    const result = await captureWorkspaceAction(async () => {
-      await action();
-      if (selectedId) {
-        setSummary(await gateway.loadSubmissionSummary(selectedId));
-      }
-      if (expandedAuditId) {
-        await loadAudits(expandedAuditId);
-      }
-    });
-
-    setBusyId("");
+    // A failed follow-up read must not invite a duplicate write.
+    const result = await captureWorkspaceAction(action);
+    if (ticket !== activeWrite.current) return false;
     if (!result.ok) {
       setError(result.message);
-      return false;
+    } else {
+      setNotice(successMessage);
+      const updated = await captureWorkspaceAction(async () => {
+        if (selectedId) await reloadQueue(selectedId);
+        if (expandedAuditId && previousAuditRead === auditRead.current) await loadAudits(expandedAuditId);
+      });
+      if (ticket !== activeWrite.current) return false;
+      if (!updated.ok) setError("操作已保存，列表刷新失败。请刷新数据后再继续。");
     }
-
-    setNotice(successMessage);
-    return true;
+    activeWrite.current = null;
+    setBusyId("");
+    return result.ok;
   }
 
   function confirmEvaluation(evaluation: Evaluation) {
@@ -269,6 +305,7 @@ export function useReviewWorkspace({
   }
 
   function beginEditing(evaluation: Evaluation) {
+    editVersion.current = evaluation.version;
     setEditingId(evaluation.id);
     setEditDraft({
       score: evaluation.score,
@@ -278,12 +315,22 @@ export function useReviewWorkspace({
   }
 
   function cancelEditing() {
+    editVersion.current = null;
     setEditingId("");
     setEditDraft(null);
   }
 
   async function saveEdit(evaluation: Evaluation) {
-    if (!editDraft) return;
+    if (!editDraft || editingId !== evaluation.id) return;
+    if (editVersion.current !== evaluation.version) {
+      setError("评分版本已更新，请对照当前结果后重新编辑。原草稿已保留。");
+      return;
+    }
+    if (!Number.isInteger(editDraft.score) || editDraft.score < 0 || editDraft.score > 100 ||
+        !editDraft.correctnessComment.trim()) {
+      setError("请填写 0 到 100 的整数分数和非空评语。");
+      return;
+    }
 
     const saved = await runAction(
       evaluation.id,
@@ -308,7 +355,7 @@ export function useReviewWorkspace({
   return {
     assignments: {
       selectedId,
-      select: setSelectedId,
+      select: selectAssignment,
       selected: selectedAssignment,
       visible: visibleAssignments,
       search: assignmentSearch,

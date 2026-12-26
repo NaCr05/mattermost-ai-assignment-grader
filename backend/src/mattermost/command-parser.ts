@@ -1,13 +1,18 @@
-export function parseMattermostDeadline(value: string) {
-  const chinaLocalTime = /^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})$/.exec(value);
-  return chinaLocalTime
-    ? new Date(`${chinaLocalTime[1]}T${chinaLocalTime[2]}:00+08:00`)
-    : new Date(value);
-}
+export { parseAssignmentDeadline as parseMattermostDeadline } from "../grading/deadline";
 
 export function parseMattermostCommand(value: unknown) {
-  const parts = String(value ?? "")
-    .split("|")
-    .map((part) => part.trim());
-  return { parts, command: parts[0]?.toLowerCase() ?? "" };
+  const text = String(value ?? "");
+  const command = text.split("|", 1)[0].trim().toLowerCase();
+  // Split only the command headers. A submitted program can contain ||, |= or literal bars.
+  const limit = command === "submit" ? 2 : command === "publish" ? 4 : 1;
+  const parts: string[] = [];
+  let offset = 0;
+  while (parts.length < limit) {
+    const separator = text.indexOf("|", offset);
+    if (separator < 0) break;
+    parts.push(text.slice(offset, separator).trim());
+    offset = separator + 1;
+  }
+  parts.push(text.slice(offset).trim());
+  return { parts, command };
 }

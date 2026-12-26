@@ -43,3 +43,6 @@ DEMO_SCRIPT.md
 OFFICIAL-DATASET.md
 scripts/import-official-class.py
 tests/run_official_dataset_tests.py
+
+# Local browser checks
+tests/browser-smoke/node_modules/

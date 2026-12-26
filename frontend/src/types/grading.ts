@@ -48,6 +48,7 @@ export interface Submission {
   id: string;
   answer: string;
   status: "submitted" | "evaluating" | "evaluated" | "failed";
+  evaluationRetryable?: boolean;
   submittedAt: string;
   student: {
     id: string;
