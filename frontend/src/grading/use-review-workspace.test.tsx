@@ -124,3 +124,75 @@ describe("review workspace state", () => {
     expect(regradeEvaluation).toHaveBeenCalledWith(evaluation.id, evaluation.version);
   });
 });
+
+describe("overlapping teacher actions", () => {
+  it("ignores a completed mutation from the previous assignment", async () => {
+    const finish = deferred<void>();
+    const gateway = createFakeGradingGateway({
+      listAssignments: async () => assignments,
+      loadSubmissionSummary: async (id) => summary(id),
+      confirmEvaluation: () => finish.promise,
+    });
+    const { result } = renderHook(() => useReviewWorkspace({ gateway }));
+    await waitFor(() => expect(result.current.queue.summary?.assignment.id).toBe("assignment-a"));
+    let previous!: Promise<boolean>;
+    act(() => { previous = result.current.editor.confirm(evaluation); });
+    act(() => result.current.assignments.select("assignment-b"));
+    await waitFor(() => expect(result.current.queue.summary?.assignment.id).toBe("assignment-b"));
+    await act(async () => { finish.resolve(); await previous; });
+    expect(result.current.queue.summary?.assignment.id).toBe("assignment-b");
+    expect(result.current.feedback.notice).toBe("");
+    expect(result.current.editor.busyId).toBe("");
+  });
+
+  it("never rebases a draft onto a version the teacher did not edit", async () => {
+    const updateEvaluation = vi.fn().mockResolvedValue(undefined);
+    const gateway = createFakeGradingGateway({
+      listAssignments: async () => assignments,
+      loadSubmissionSummary: async (id) => summary(id),
+      updateEvaluation,
+    });
+    const { result } = renderHook(() => useReviewWorkspace({ gateway }));
+    await waitFor(() => expect(result.current.queue.summary?.count).toBe(1));
+    act(() => result.current.editor.begin(evaluation));
+    await act(async () => { await result.current.editor.save({ ...evaluation, version: 2 }); });
+    expect(updateEvaluation).not.toHaveBeenCalled();
+    expect(result.current.editor.draft).not.toBeNull();
+    expect(result.current.feedback.error).toContain("版本");
+  });
+
+  it("keeps the latest queue when an older manual refresh finishes", async () => {
+    const stale = deferred<Assignment[]>();
+    const gateway = createFakeGradingGateway({
+      listAssignments: vi.fn().mockResolvedValueOnce(assignments).mockReturnValueOnce(stale.promise),
+      loadSubmissionSummary: async (id) => summary(id),
+    });
+    const { result } = renderHook(() => useReviewWorkspace({ gateway }));
+    await waitFor(() => expect(result.current.queue.summary?.count).toBe(1));
+    let refresh!: Promise<void>;
+    act(() => { refresh = result.current.feedback.refresh(); });
+    act(() => result.current.assignments.select("assignment-b"));
+    await waitFor(() => expect(result.current.queue.summary?.assignment.id).toBe("assignment-b"));
+    await act(async () => { stale.resolve(assignments); await refresh; });
+    expect(result.current.queue.summary?.assignment.id).toBe("assignment-b");
+    expect(result.current.queue.loading).toBe(false);
+  });
+
+  it("distinguishes a completed save from a failed queue refresh", async () => {
+    const updateEvaluation = vi.fn().mockResolvedValue(undefined);
+    const gateway = createFakeGradingGateway({
+      listAssignments: async () => assignments,
+      loadSubmissionSummary: vi.fn().mockResolvedValueOnce(summary("assignment-a"))
+        .mockRejectedValueOnce(new Error("no connection")),
+      updateEvaluation,
+    });
+    const { result } = renderHook(() => useReviewWorkspace({ gateway }));
+    await waitFor(() => expect(result.current.queue.summary?.count).toBe(1));
+    act(() => result.current.editor.begin(evaluation));
+    await act(async () => { await result.current.editor.save(evaluation); });
+    expect(result.current.editor.draft).toBeNull();
+    expect(result.current.feedback.notice).toContain("已保存");
+    expect(result.current.feedback.error).toContain("刷新");
+    expect(updateEvaluation).toHaveBeenCalledTimes(1);
+  });
+});

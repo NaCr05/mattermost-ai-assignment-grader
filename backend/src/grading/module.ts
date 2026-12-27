@@ -2,10 +2,12 @@ import { logError, logInfo, logWarn } from "../logger";
 import { prisma as defaultPrisma } from "../prisma";
 import type { EvaluationAgent } from "./agent-port";
 import { toEvaluationDto } from "./dto";
+import { expiredClaim } from "./submission";
 import { createHttpEvaluationAgent } from "./http-agent-adapter";
 
 type GradingDatabase = typeof defaultPrisma;
-type EvaluationAuditAction = "generated" | "regraded";
+type InitialCommand = { submissionId: string; actorId?: string | null; expectedAnswer?: string };
+type RegradeClaim = { id: string; version: number; teacherId: string };
 
 export type EvaluationChanges = {
   score?: number;
@@ -81,13 +83,13 @@ export function createGradingModule(
     });
   }
 
-  async function evaluateSubmission(command: {
-    submissionId: string;
-    auditAction?: EvaluationAuditAction;
-    actorId?: string | null;
-  }) {
-    const auditAction = command.auditAction ?? "generated";
-    const actorId = command.actorId ?? null;
+  async function evaluateSubmission(command: InitialCommand) {
+    return runEvaluation(command);
+  }
+
+  async function runEvaluation(command: InitialCommand, regrade?: RegradeClaim) {
+    const auditAction = regrade ? "regraded" : "generated";
+    const actorId = regrade?.teacherId ?? command.actorId ?? null;
     const startedAt = performance.now();
 
     logInfo("evaluation.started", {
@@ -96,45 +98,51 @@ export function createGradingModule(
       actorId,
     });
 
-    const submission = await database.submission.findUnique({
-      where: { id: command.submissionId },
-      include: {
-        assignment: true,
-        student: {
-          select: { username: true, displayName: true },
-        },
-      },
-    });
-
-    if (!submission) {
-      logWarn("evaluation.submission_not_found", {
-        submissionId: command.submissionId,
-        auditAction,
-        actorId,
-      });
-      return null;
-    }
-
-    if (auditAction === "generated") {
-      const claimed = await database.submission.updateMany({
+    // Reserve the parent first in every writer. Read the answer only after
+    // acquiring the claim, and never keep a transaction open across inference.
+    const submission = await database.$transaction(async (tx) => {
+      const expired = expiredClaim();
+      const claim = await tx.submission.updateMany({
         where: {
           id: command.submissionId,
-          status: { in: ["submitted", "failed"] },
+          ...(regrade
+            ? { OR: [{ status: { in: ["evaluated" as const, "failed" as const] } }, expired] }
+            : {
+                OR: [{ status: { in: ["submitted" as const, "failed" as const] } }, expired],
+                evaluation: { is: null },
+                ...(command.expectedAnswer !== undefined ? { answer: command.expectedAnswer } : {}),
+              }),
         },
         data: { status: "evaluating" },
       });
-      if (claimed.count === 0) {
-        throw new GradingError(
-          "conflict",
-          "Submission is already being evaluated or has an evaluation.",
-        );
+      if (!claim.count) {
+        if (!(await tx.submission.findUnique({ where: { id: command.submissionId }, select: { id: true } }))) {
+          return null;
+        }
+        throw new GradingError("conflict", "Submission changed, is being evaluated or already has an evaluation.");
       }
-    } else {
-      await database.submission.update({
+      if (regrade) {
+        const claimed = await tx.evaluation.updateMany({
+          where: {
+            id: regrade.id, submissionId: command.submissionId, version: regrade.version,
+            OR: [
+              { status: { in: [...editableEvaluationStatuses] } },
+              { status: "regrading", updatedAt: expired.updatedAt },
+            ],
+          },
+          data: {
+            status: "regrading", reviewedById: regrade.teacherId, reviewedAt: new Date(), errorMessage: null,
+          },
+        });
+        if (!claimed.count) throw new GradingError("conflict", "Evaluation was updated by another reviewer.");
+      }
+      return tx.submission.findUniqueOrThrow({
         where: { id: command.submissionId },
-        data: { status: "evaluating" },
+        include: { assignment: true, student: { select: { displayName: true } } },
       });
-    }
+    });
+    if (!submission) return null;
+    const activeClaim = { id: submission.id, status: "evaluating" as const, updatedAt: submission.updatedAt };
 
     try {
       const agentResult = await evaluationAgent.evaluate({
@@ -164,6 +172,10 @@ export function createGradingModule(
       };
 
       const evaluation = await database.$transaction(async (transaction) => {
+        const completed = await transaction.submission.updateMany({
+          where: activeClaim, data: { status: "evaluated" },
+        });
+        if (!completed.count) throw new GradingError("conflict", "A newer submission replaced this evaluation.");
         const savedEvaluation = await transaction.evaluation.upsert({
           where: { submissionId: command.submissionId },
           update: {
@@ -197,11 +209,6 @@ export function createGradingModule(
             agentRawOutput: agentResult.raw_output,
             ...agentMetadata,
           },
-        });
-
-        await transaction.submission.update({
-          where: { id: command.submissionId },
-          data: { status: "evaluated" },
         });
 
         await transaction.evaluationAudit.create({
@@ -256,14 +263,15 @@ export function createGradingModule(
       };
     } catch (error) {
       await database.$transaction(async (transaction) => {
-        await transaction.submission.update({
-          where: { id: command.submissionId },
-          data: { status: "failed" },
+        const failed = await transaction.submission.updateMany({
+          where: activeClaim, data: { status: "failed" },
         });
 
-        if (auditAction === "regraded") {
+        if (failed.count && regrade) {
           await transaction.evaluation.updateMany({
             where: {
+              id: regrade.id,
+              version: regrade.version,
               submissionId: command.submissionId,
               status: "regrading",
             },
@@ -320,34 +328,16 @@ export function createGradingModule(
     const expectedVersion = command.expectedVersion ?? evaluation.version;
 
     if (command.kind === "regrade") {
-      const claimed = await database.evaluation.updateMany({
-        where: {
-          id: evaluation.id,
-          version: expectedVersion,
-          status: { in: [...editableEvaluationStatuses] },
-        },
-        data: {
-          status: "regrading",
-          reviewedById: teacher.id,
-          reviewedAt: new Date(),
-          errorMessage: null,
-        },
-      });
-      if (claimed.count === 0) {
-        throw new GradingError(
-          "conflict",
-          "Evaluation was updated by another reviewer or is already being regraded.",
-        );
-      }
-
-      return evaluateSubmission({
-        submissionId: evaluation.submissionId,
-        auditAction: "regraded",
-        actorId: teacher.id,
-      });
+      return runEvaluation(
+        { submissionId: evaluation.submissionId },
+        { id: evaluation.id, version: expectedVersion, teacherId: teacher.id },
+      );
     }
 
     return database.$transaction(async (transaction) => {
+      // Use the same lock order as resubmission and regrading. No version is
+      // advanced on an idempotent confirm.
+      await transaction.$queryRaw`SELECT id FROM "Submission" WHERE id = ${evaluation.submissionId} FOR UPDATE`;
       if (command.kind === "confirm") {
         if (evaluation.status === "confirmed") {
           if (expectedVersion !== evaluation.version) {

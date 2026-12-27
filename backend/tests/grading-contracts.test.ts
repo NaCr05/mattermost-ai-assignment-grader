@@ -9,6 +9,7 @@ import {
   createHttpEvaluationAgent,
   EvaluationAgentError,
 } from "../src/grading/http-agent-adapter";
+import { parseMattermostCommand, parseMattermostDeadline } from "../src/mattermost/command-parser";
 import { serializeError } from "../src/logger";
 
 const validResult: EvaluationAgentResult = {
@@ -162,4 +163,36 @@ test("structured logs redact error messages and stacks by default", () => {
     if (previous === undefined) delete process.env.LOG_ERROR_DETAILS;
     else process.env.LOG_ERROR_DETAILS = previous;
   }
+});
+
+test("slash commands preserve operators, literal bars and multiline code", () => {
+  const answer = 'if (x || y) { mask |= 2; }\n  print("a|b");';
+  const decoded = parseMattermostCommand("SuBmIt | id | " + answer);
+  assert.equal(decoded.command, "submit");
+  assert.equal(decoded.parts[2], answer);
+  assert.equal(parseMattermostCommand("publish | title | date | q | a || b").parts[4], "a || b");
+});
+
+test("local deadlines respect leap years and never roll into another day", () => {
+  assert.equal(parseMattermostDeadline("2028-02-29 18:25").toISOString(), "2028-02-29T10:25:00.000Z");
+  assert.equal(parseMattermostDeadline("2028-02-29T00:00:01.123+08:00").toISOString(), "2028-02-28T16:00:01.123Z");
+  assert.equal(parseMattermostDeadline("2028-02-29").toISOString(), "2028-02-29T00:00:00.000Z");
+  for (const value of ["2027-02-29 12:30", "2028-02-29 24:00", "2027-04-31 12:00",
+    "2027-02-29T12:30:00Z", "2028-02-30", "2027-04-31T01:00+08:00", "2028-01-01T24:00Z"]) {
+    assert.ok(Number.isNaN(parseMattermostDeadline(value).getTime()));
+  }
+});
+
+test("reject invalid grading metadata before it reaches storage", () => {
+  const obs = {
+    model_name: "mock", prompt_version: "v1", duration_ms: 0,
+    usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2, estimated_cost_usd: 0 },
+  };
+  for (const changes of [
+    { suggestions: Array(51).fill("more") },
+    { raw_output: "x".repeat(200001) },
+    { observability: { ...obs, usage: { ...obs.usage, input_tokens: 0.5 } } },
+    { observability: { ...obs, usage: { ...obs.usage, total_tokens: 3_000_000_000 } } },
+    { observability: { ...obs, model_name: "x".repeat(201) } },
+  ]) assert.throws(() => parseEvaluationAgentResult({ ...validResult, ...changes }));
 });

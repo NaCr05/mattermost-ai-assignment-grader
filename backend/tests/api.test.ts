@@ -170,6 +170,15 @@ test("TIDE grading API authenticated workflow", async (suite) => {
       assert.equal(statuses[8], 429);
     });
 
+    await suite.test("an invalid deadline cannot silently move into the next month", async () => {
+      const published = await request("/assignments", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ title: "Invalid deadline", question: "Test", deadline: "2027-02-29T12:00:00Z" }),
+      }, teacherSession);
+      assert.equal(published.response.status, 400);
+    });
+
     await suite.test("identity is derived from the session", async () => {
       const studentPublish = await request("/assignments", {
         method: "POST",
@@ -321,6 +330,16 @@ test("TIDE grading API authenticated workflow", async (suite) => {
         (action: { integration: { context: { action: string } } }) => action.integration.context.action === "confirm",
       );
       assert.match(confirmAction.integration.context.signature, /^[a-f0-9]{64}$/);
+      const unmapped = await request("/mattermost/actions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          user_id: "other-" + mattermostUserId,
+          user_name: teacher.username,
+          context: confirmAction.integration.context,
+        }),
+      });
+      assert.equal(unmapped.response.status, 403);
       const staleContext = {
         ...confirmAction.integration.context,
         version: confirmAction.integration.context.version - 1,

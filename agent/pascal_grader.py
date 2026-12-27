@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from queue import Empty
 from typing import Any
 
-from models import EvaluationReport, EvaluationRequest
+from models import EvaluationReport, EvaluationRequest, grade_from_score
 
 OFFICIAL_ASSIGNMENT_MARKERS = (
     "pascal's triangle",
@@ -266,18 +266,6 @@ def score_report(report: str) -> tuple[int, dict[str, int]]:
     return sum(dimensions.values()), dimensions
 
 
-def _grade_from_score(score: float) -> str:
-    if score >= 90:
-        return "A"
-    if score >= 80:
-        return "B"
-    if score >= 70:
-        return "C"
-    if score >= 60:
-        return "D"
-    return "F"
-
-
 def evaluate_pascal_submission(
     request: EvaluationRequest,
 ) -> tuple[EvaluationReport, dict[str, Any]]:
@@ -384,7 +372,7 @@ def evaluate_pascal_submission(
         main_problems=main_problems,
         suggestions=suggestions,
         score=displayed_score,
-        grade=_grade_from_score(suggested_total),
+        grade=grade_from_score(displayed_score),
     )
     return report, {
         **evidence.as_dict(),

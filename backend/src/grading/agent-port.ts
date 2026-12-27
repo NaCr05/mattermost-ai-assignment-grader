@@ -1,3 +1,4 @@
+import { fitsAgent } from "./submission";
 export const completenessLevels = ["complete", "partial", "incomplete"] as const;
 export const correctnessLevels = [
   "correct",
@@ -63,11 +64,15 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+function isFeedbackText(value: unknown): value is string {
+  return isNonEmptyString(value) && fitsAgent(value, 20_000);
+}
+
 function isNonEmptyStringList(value: unknown): value is string[] {
   return (
     Array.isArray(value) &&
-    value.length > 0 &&
-    value.every((item) => isNonEmptyString(item))
+    value.length > 0 && value.length <= 50 &&
+    value.every(isFeedbackText)
   );
 }
 
@@ -91,7 +96,7 @@ export function parseEvaluationAgentResult(
   if (
     !isRecord(completeness) ||
     !completenessLevels.includes(completeness.level as never) ||
-    !isNonEmptyString(completeness.comment)
+    !isFeedbackText(completeness.comment)
   ) {
     throw new Error("Evaluation Agent completeness result is invalid.");
   }
@@ -99,7 +104,7 @@ export function parseEvaluationAgentResult(
   if (
     !isRecord(correctness) ||
     !correctnessLevels.includes(correctness.level as never) ||
-    !isNonEmptyString(correctness.comment)
+    !isFeedbackText(correctness.comment)
   ) {
     throw new Error("Evaluation Agent correctness result is invalid.");
   }
@@ -127,7 +132,7 @@ export function parseEvaluationAgentResult(
     throw new Error("Evaluation Agent attempts value is invalid.");
   }
 
-  if (typeof value.raw_output !== "string") {
+  if (typeof value.raw_output !== "string" || !fitsAgent(value.raw_output, 200_000)) {
     throw new Error("Evaluation Agent raw output is invalid.");
   }
 
@@ -145,12 +150,16 @@ export function parseEvaluationAgentResult(
     );
     if (
       !isNonEmptyString(value.observability.model_name) ||
+      !fitsAgent(value.observability.model_name, 200) ||
       !isNonEmptyString(value.observability.prompt_version) ||
+      !fitsAgent(value.observability.prompt_version, 100) ||
+      (requestId !== undefined && !fitsAgent(requestId, 128)) ||
       durationMs === null ||
       inputTokens === null ||
       outputTokens === null ||
       totalTokens === null ||
-      estimatedCostUsd === null
+      ![inputTokens, outputTokens, totalTokens].every((n) => Number.isInteger(n) && n <= 2_147_483_647) ||
+      estimatedCostUsd === null || estimatedCostUsd >= 100_000_000
     ) {
       throw new Error("Evaluation Agent observability result is invalid.");
     }

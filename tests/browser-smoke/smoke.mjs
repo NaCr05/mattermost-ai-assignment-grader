@@ -8,7 +8,10 @@ import {
 } from "./fixture.mjs";
 
 const frontendUrl = process.env.FRONTEND_URL ?? "http://frontend:5173";
-const browser = await chromium.launch({ headless: true });
+const browser = await chromium.launch({
+  headless: true,
+  ...(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {}),
+});
 
 function captureBrowserErrors(page) {
   const errors = [];
@@ -78,14 +81,22 @@ try {
     fulfillJson(route, teacherSession));
   await teacherPage.route("**/assignments", (route) =>
     fulfillJson(route, assignments));
+  const queue = structuredClone(submissionSummary);
+  Object.assign(queue.submissions[1], { status: "evaluating", evaluationRetryable: true });
+  queue.submissions[1].evaluation.status = "regrading";
+  Object.assign(queue.submissions[2], { status: "evaluating", evaluationRetryable: true });
   await teacherPage.route("**/assignments/*/submissions", (route) =>
-    fulfillJson(route, submissionSummary));
+    fulfillJson(route, queue));
   await teacherPage.route("**/submissions/*/evaluation-audits", (route) =>
     fulfillJson(route, auditResponse));
 
   await openPage(teacherPage);
   await teacherPage.getByRole("heading", { name: "作业评估工作台" }).waitFor();
   await teacherPage.getByText("匿名学生 A", { exact: true }).waitFor();
+  for (const name of ["重试初评", "再次发起重评"]) {
+    const retry = teacherPage.getByRole("button", { name, exact: true });
+    if (!(await retry.isEnabled())) throw new Error("Interrupted evaluation cannot be retried.");
+  }
   await teacherPage.getByRole("button", { name: "查看评估历史" }).first().click();
   await teacherPage.getByRole("heading", { name: "评估审计时间线" }).waitFor();
   await assertPageMetadata(teacherPage);

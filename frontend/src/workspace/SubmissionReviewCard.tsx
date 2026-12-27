@@ -21,7 +21,8 @@ export function SubmissionReviewCard(input: {
   const { submission, editor, audit } = input;
   const evaluation = submission.evaluation;
   const isEditing = evaluation?.id === editor.editingId;
-  const isBusy = editor.busyId === (evaluation?.id ?? submission.id);
+  const canRetry = submission.status === "evaluating" && submission.evaluationRetryable;
+  const isBusy = !!editor.busyId || (submission.status === "evaluating" && !canRetry);
   const isAuditOpen = audit.expandedId === submission.id;
   const audits = audit.bySubmission[submission.id] ?? [];
 
@@ -52,15 +53,17 @@ export function SubmissionReviewCard(input: {
         <p>{submission.answer}</p>
       </div>
 
+      {canRetry && <p role="status">上次评估超过 5 分钟未完成。可以手动重试。</p>}
       {!evaluation ? (
         <div className="no-evaluation">
-          <p>这份提交尚未生成评估报告。</p>
+          <p>{submission.status === "failed" ? "本次评估未成功，可以重试。" : "这份提交尚未生成评估报告。"}</p>
           <button
             className="button"
             disabled={isBusy}
             onClick={() => void editor.create(submission)}
           >
-            {isBusy ? "评估中…" : "生成基础评估"}
+            {editor.busyId === submission.id || (submission.status === "evaluating" && !canRetry)
+              ? "评估中…" : canRetry ? "重试初评" : "生成基础评估"}
           </button>
         </div>
       ) : (
@@ -116,16 +119,18 @@ export function SubmissionReviewCard(input: {
                     type="number"
                     min="0"
                     max="100"
-                    value={editor.draft.score}
+                    disabled={isBusy}
+                    value={Number.isNaN(editor.draft.score) ? "" : editor.draft.score}
                     onChange={(event) => editor.setDraft({
                       ...editor.draft!,
-                      score: Number(event.target.value),
+                      score: event.target.valueAsNumber,
                     })}
                   />
                 </label>
                 <label>
                   等级
                   <select
+                    disabled={isBusy}
                     value={editor.draft.grade}
                     onChange={(event) => editor.setDraft({
                       ...editor.draft!,
@@ -141,6 +146,7 @@ export function SubmissionReviewCard(input: {
                   正确性评语
                   <textarea
                     rows={3}
+                    disabled={isBusy}
                     value={editor.draft.correctnessComment}
                     onChange={(event) => editor.setDraft({
                       ...editor.draft!,
@@ -161,7 +167,7 @@ export function SubmissionReviewCard(input: {
                   >
                     保存修改
                   </button>
-                  <button className="button button--ghost" onClick={editor.cancel}>
+                  <button className="button button--ghost" disabled={isBusy} onClick={editor.cancel}>
                     取消
                   </button>
                 </>
@@ -187,12 +193,11 @@ export function SubmissionReviewCard(input: {
                   </button>
                   <button
                     className="button button--ghost"
-                    disabled={isBusy || evaluation.status === "regrading"}
+                    disabled={isBusy || (evaluation.status === "regrading" && !canRetry)}
                     onClick={() => void editor.regrade(evaluation)}
                   >
-                    {isBusy || evaluation.status === "regrading"
-                      ? "处理中…"
-                      : "重新评估"}
+                    {isBusy || (evaluation.status === "regrading" && !canRetry)
+                      ? "处理中…" : canRetry ? "再次发起重评" : "重新评估"}
                   </button>
                 </>
               )}
